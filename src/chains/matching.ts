@@ -11,8 +11,9 @@ import {
   findSimilarJobsForApplicant,
   findSimilarApplicantsForJob,
 } from '../services/vectorStore/index.js';
-import { readStore, writeStore, addObservabilityEntry, generateId, now } from '../models/store.js';
+import { readStore, updateStore, addObservabilityEntry, generateId, now } from '../models/store.js';
 import type { Applicant, JobPosting, Application } from '../models/store.js';
+import { withVectorstoreSpan } from '../telemetry/p2Operations.js';
 
 export interface MatchingResult {
   applicationId: string;
@@ -113,13 +114,18 @@ export async function calculateMatchScore(
   const educationScore = calculateEducationScore(applicant, job);
   const experienceScore = calculateExperienceScore(applicant, job);
 
-  // Calculate semantic similarity
+  // Calculate semantic similarity — wrapped so failure is visible in traces (S09-AC3).
+  // Caught fallback (semanticScore=0) remains observable even though HTTP status stays 200.
   let semanticScore = 0;
   try {
-    semanticScore = await calculateSemanticSimilarity(jobId, applicantId);
-    // Convert 0-1 to 0-10 scale
-    semanticScore = Math.round(semanticScore * 10);
+    semanticScore = await withVectorstoreSpan('semantic_similarity', 'semantic_matching', async () => {
+      const raw = await calculateSemanticSimilarity(jobId, applicantId);
+      // Convert 0-1 to 0-10 scale
+      return Math.round(raw * 10);
+    });
   } catch (error) {
+    // Caught fallback — telemetry already recorded the failure in the span above.
+    // Business behavior preserved: score falls back to 0 (S07-AC2, S09-AC3).
     console.warn('Semantic similarity calculation failed, using 0:', error);
   }
 
@@ -153,6 +159,22 @@ export async function calculateMatchScore(
   };
 }
 
+/** Apply computed scores to the latest application records in one atomic update. */
+async function applyScores(scored: Array<{ id: string; semanticScore: number; matchScore: number }>): Promise<void> {
+  if (scored.length === 0) return;
+  const byId = new Map(scored.map((s) => [s.id, s]));
+  await updateStore((store) => {
+    const ts = now();
+    for (const app of store.applications) {
+      const s = byId.get(app.id);
+      if (!s) continue;
+      (app as any).semanticScore = s.semanticScore;
+      (app as any).matchScore = s.matchScore;
+      app.updatedAt = ts;
+    }
+  });
+}
+
 /**
  * Re-score all applications for a job
  */
@@ -172,15 +194,15 @@ export async function rescoreApplicationsForJob(jobId: string): Promise<{
 
   let updated = 0;
   let errors = 0;
+  // Scores are computed outside the transaction (vector-store/network calls) and then applied
+  // to the CURRENT application records, so concurrent status changes are never overwritten.
+  const scored: Array<{ id: string; semanticScore: number; matchScore: number }> = [];
 
   for (const app of store.applications.filter((a: Application) => a.jobPostingId === jobId)) {
     try {
       const result = await calculateMatchScore(app.applicantId, jobId);
       const semanticScoreNormalized = result.semanticScore / 10; // Convert back to 0-1 for storage
-      
-      (app as any).semanticScore = semanticScoreNormalized;
-      (app as any).matchScore = result.finalScore;
-      app.updatedAt = now();
+      scored.push({ id: app.id, semanticScore: semanticScoreNormalized, matchScore: result.finalScore });
       updated++;
     } catch (error) {
       console.error(`Failed to rescore application ${app.id}:`, error);
@@ -188,7 +210,7 @@ export async function rescoreApplicationsForJob(jobId: string): Promise<{
     }
   }
 
-  await writeStore(store);
+  await applyScores(scored);
   return { updated, errors };
 }
 
@@ -271,11 +293,19 @@ export async function rebuildSemanticIndex(): Promise<{
   applicationsRescored: number;
   errors: number;
 }> {
+  // Outer span covers the full rebuild; partial success (errors > 0, HTTP 200) is
+  // visible in the outcome attribute on this span (S09-AC3).
+  // 'partial' requires orchestrator schema integration (see observability/p2/schema-contract.md).
+  return withVectorstoreSpan(
+    'reindex',
+    'semantic_rebuild',
+    async () => {
   const store = await readStore();
   let jobsIndexed = 0;
   let applicantsIndexed = 0;
   let applicationsRescored = 0;
   let errors = 0;
+  const scored: Array<{ id: string; semanticScore: number; matchScore: number }> = [];
 
   // Index all active jobs
   for (const job of store.jobs.filter((j: JobPosting) => j.isActive)) {
@@ -303,11 +333,8 @@ export async function rebuildSemanticIndex(): Promise<{
   for (const app of store.applications) {
     try {
       const semanticScore = await calculateSemanticSimilarity(app.jobPostingId, app.applicantId);
-      (app as any).semanticScore = semanticScore;
-      
       const result = await calculateMatchScore(app.applicantId, app.jobPostingId);
-      (app as any).matchScore = result.finalScore;
-      app.updatedAt = now();
+      scored.push({ id: app.id, semanticScore, matchScore: result.finalScore });
       applicationsRescored++;
     } catch (error) {
       console.error(`Failed to rescore application ${app.id}:`, error);
@@ -315,7 +342,7 @@ export async function rebuildSemanticIndex(): Promise<{
     }
   }
 
-  await writeStore(store);
+  await applyScores(scored);
 
   await addObservabilityEntry({
     id: generateId(),
@@ -329,4 +356,8 @@ export async function rebuildSemanticIndex(): Promise<{
   });
 
   return { jobsIndexed, applicantsIndexed, applicationsRescored, errors };
+    },
+    // Outcome: 'partial' when some items failed but call succeeded (needs schema integration)
+    (result) => result.errors > 0 ? 'partial' : 'success',
+  ); // end withVectorstoreSpan('reindex')
 }
